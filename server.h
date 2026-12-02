@@ -4,9 +4,31 @@
 #undef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+typedef SOCKET sockfd;
+#define SOCKFD_INVALID INVALID_SOCKET
+#define sock_close(fd) closesocket(fd)
+#define sock_read(fd, buf, len) recv((fd), (char*)(buf), (int)(len), 0)
+#define sock_write(fd, buf, len) send((fd), (const char*)(buf), (int)(len), 0)
+#else
 #include <sys/socket.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <unistd.h>
+
+typedef int sockfd;
+#define SOCKFD_INVALID (-1)
+#define sock_close(fd) close(fd)
+#define sock_read(fd, buf, len) read((fd), (buf), (len))
+#define sock_write(fd, buf, len) write((fd), (buf), (len))
+#endif
 
 #pragma RcB2 DEP "server.c"
 
@@ -31,16 +53,16 @@ union sockaddr_union {
 
 struct client {
 	union sockaddr_union addr;
-	int fd;
+	sockfd fd;
 };
 
 struct server {
-	int fd;
+	sockfd fd;
 };
 
 int resolve(const char *host, unsigned short port, struct addrinfo** addr);
 int resolve_sa(const char *host, unsigned short port, union sockaddr_union *res);
-int bindtoip(int fd, union sockaddr_union *bindaddr);
+int bindtoip(sockfd fd, union sockaddr_union *bindaddr);
 
 int server_waitclient(struct server *server, struct client* client);
 int server_setup(struct server *server, const char* listenip, unsigned short port);

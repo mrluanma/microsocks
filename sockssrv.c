@@ -27,14 +27,63 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <pthread.h>
 #include <signal.h>
+#ifndef _WIN32
 #include <poll.h>
 #include <arpa/inet.h>
+#else
+#include <stdarg.h>
+#include <io.h>
+#include <getopt.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 #include "server.h"
 #include "sblist.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#define poll WSAPoll
+#define usleep(us) Sleep(((us)+999)/1000)
+
+static int dprintf(int fd, const char* fmt, ...) {
+	va_list ap;
+	char buf[1024];
+	int n;
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	if(n < 0) return n;
+	if(n >= (int)sizeof buf) n = sizeof buf - 1;
+	return _write(fd, buf, n);
+}
+
+static int sock_errno(void) {
+	switch(WSAGetLastError()) {
+		case WSAEINTR: return EINTR;
+		case WSAEWOULDBLOCK: return EAGAIN;
+		case WSAETIMEDOUT: return ETIMEDOUT;
+		case WSAEPROTOTYPE: return EPROTOTYPE;
+		case WSAEPROTONOSUPPORT: return EPROTONOSUPPORT;
+		case WSAEAFNOSUPPORT: return EAFNOSUPPORT;
+		case WSAECONNREFUSED: return ECONNREFUSED;
+		case WSAENETDOWN: return ENETDOWN;
+		case WSAENETUNREACH: return ENETUNREACH;
+		case WSAEHOSTUNREACH: return EHOSTUNREACH;
+		case WSAEBADF: return EBADF;
+	}
+	return errno;
+}
+
+static void sock_perror(const char* s) {
+	dprintf(2, "%s: winsock error %d\n", s, WSAGetLastError());
+}
+#else
+#define sock_errno() errno
+#define sock_perror perror
+#endif
 
 /* timeout in microseconds on resource exhaustion to prevent excessive
    cpu usage. */
@@ -125,7 +174,7 @@ static struct addrinfo* addr_choose(struct addrinfo* list, union sockaddr_union*
 	return list;
 }
 
-static int connect_socks_target(unsigned char *buf, size_t n, struct client *client) {
+static intptr_t connect_socks_target(unsigned char *buf, size_t n, struct client *client) {
 	if(n < 5) return -EC_GENERAL_FAILURE;
 	if(buf[0] != 5) return -EC_GENERAL_FAILURE;
 	if(buf[1] != 1) return -EC_COMMAND_NOT_SUPPORTED; /* we support only CONNECT method */
@@ -161,12 +210,12 @@ static int connect_socks_target(unsigned char *buf, size_t n, struct client *cli
 	/* there's no suitable errorcode in rfc1928 for dns lookup failure */
 	if(resolve(namebuf, port, &remote)) return -EC_GENERAL_FAILURE;
 	struct addrinfo* raddr = addr_choose(remote, &bind_addr);
-	int fd = socket(raddr->ai_family, SOCK_STREAM, 0);
-	if(fd == -1) {
+	sockfd fd = socket(raddr->ai_family, SOCK_STREAM, 0);
+	if(fd == SOCKFD_INVALID) {
 		eval_errno:
-		if(fd != -1) close(fd);
+		if(fd != SOCKFD_INVALID) sock_close(fd);
 		freeaddrinfo(remote);
-		switch(errno) {
+		switch(sock_errno()) {
 			case ETIMEDOUT:
 				return -EC_TTL_EXPIRED;
 			case EPROTOTYPE:
@@ -182,7 +231,7 @@ static int connect_socks_target(unsigned char *buf, size_t n, struct client *cli
 				return -EC_HOST_UNREACHABLE;
 			case EBADF:
 			default:
-			perror("socket/connect");
+			sock_perror("socket/connect");
 			return -EC_GENERAL_FAILURE;
 		}
 	}
@@ -198,7 +247,7 @@ static int connect_socks_target(unsigned char *buf, size_t n, struct client *cli
 		af = SOCKADDR_UNION_AF(&client->addr);
 		void *ipdata = SOCKADDR_UNION_ADDRESS(&client->addr);
 		inet_ntop(af, ipdata, clientname, sizeof clientname);
-		dolog("client[%d] %s: connected to %s:%d\n", client->fd, clientname, namebuf, port);
+		dolog("client[%d] %s: connected to %s:%d\n", (int)client->fd, clientname, namebuf, port);
 	}
 	return fd;
 }
@@ -252,21 +301,21 @@ static enum authmethod check_auth_method(unsigned char *buf, size_t n, struct cl
 	return AM_INVALID;
 }
 
-static void send_auth_response(int fd, int version, enum authmethod meth) {
+static void send_auth_response(sockfd fd, int version, enum authmethod meth) {
 	unsigned char buf[2];
 	buf[0] = version;
 	buf[1] = meth;
-	write(fd, buf, 2);
+	sock_write(fd, buf, 2);
 }
 
-static void send_error(int fd, enum errorcode ec) {
+static void send_error(sockfd fd, enum errorcode ec) {
 	/* position 4 contains ATYP, the address type, which is the same as used in the connect
 	   request. we're lazy and return always IPV4 address type in errors. */
 	char buf[10] = { 5, ec, 0, 1 /*AT_IPV4*/, 0,0,0,0, 0,0 };
-	write(fd, buf, 10);
+	sock_write(fd, buf, 10);
 }
 
-static void copyloop(int fd1, int fd2) {
+static void copyloop(sockfd fd1, sockfd fd2) {
 	struct pollfd fds[2] = {
 		[0] = {.fd = fd1, .events = POLLIN},
 		[1] = {.fd = fd2, .events = POLLIN},
@@ -277,20 +326,20 @@ static void copyloop(int fd1, int fd2) {
 			case 0:
 				return;
 			case -1:
-				if(errno == EINTR || errno == EAGAIN) continue;
-				else perror("poll");
+				if(sock_errno() == EINTR || sock_errno() == EAGAIN) continue;
+				else sock_perror("poll");
 				return;
 		}
-		int infd = (fds[0].revents & POLLIN) ? fd1 : fd2;
-		int outfd = infd == fd2 ? fd1 : fd2;
+		sockfd infd = (fds[0].revents & POLLIN) ? fd1 : fd2;
+		sockfd outfd = infd == fd2 ? fd1 : fd2;
 		/* since the biggest stack consumer in the entire code is
 		   libc's getaddrinfo(), we can safely use at least half the
 		   available stacksize to improve throughput. */
 		char buf[MIN(16*1024, THREAD_STACK_SIZE/2)];
-		ssize_t sent = 0, n = read(infd, buf, sizeof buf);
+		ssize_t sent = 0, n = sock_read(infd, buf, sizeof buf);
 		if(n <= 0) return;
 		while(sent < n) {
-			ssize_t m = write(outfd, buf+sent, n-sent);
+			ssize_t m = sock_write(outfd, buf+sent, n-sent);
 			if(m < 0) return;
 			sent += m;
 		}
@@ -314,26 +363,26 @@ static enum errorcode check_credentials(unsigned char* buf, size_t n) {
 	return EC_NOT_ALLOWED;
 }
 
-static int handshake(struct thread *t) {
+static sockfd handshake(struct thread *t) {
 	unsigned char buf[1024];
 	ssize_t n;
-	int ret;
+	intptr_t ret;
 	enum authmethod am;
 	t->state = SS_1_CONNECTED;
-	while((n = recv(t->client.fd, buf, sizeof buf, 0)) > 0) {
+	while((n = recv(t->client.fd, (void*) buf, sizeof buf, 0)) > 0) {
 		switch(t->state) {
 			case SS_1_CONNECTED:
 				am = check_auth_method(buf, n, &t->client);
 				if(am == AM_NO_AUTH) t->state = SS_3_AUTHED;
 				else if (am == AM_USERNAME) t->state = SS_2_NEED_AUTH;
 				send_auth_response(t->client.fd, 5, am);
-				if(am == AM_INVALID) return -1;
+				if(am == AM_INVALID) return SOCKFD_INVALID;
 				break;
 			case SS_2_NEED_AUTH:
 				ret = check_credentials(buf, n);
 				send_auth_response(t->client.fd, 1, ret);
 				if(ret != EC_SUCCESS)
-					return -1;
+					return SOCKFD_INVALID;
 				t->state = SS_3_AUTHED;
 				if(auth_ips && !pthread_rwlock_wrlock(&auth_ips_lock)) {
 					if(!is_in_authed_list(&t->client.addr))
@@ -344,24 +393,24 @@ static int handshake(struct thread *t) {
 			case SS_3_AUTHED:
 				ret = connect_socks_target(buf, n, &t->client);
 				if(ret < 0) {
-					send_error(t->client.fd, ret*-1);
-					return -1;
+					send_error(t->client.fd, (enum errorcode)(-ret));
+					return SOCKFD_INVALID;
 				}
 				send_error(t->client.fd, EC_SUCCESS);
-				return ret;
+				return (sockfd) ret;
 		}
 	}
-	return -1;
+	return SOCKFD_INVALID;
 }
 
 static void* clientthread(void *data) {
 	struct thread *t = data;
-	int remotefd = handshake(t);
-	if(remotefd != -1) {
+	sockfd remotefd = handshake(t);
+	if(remotefd != SOCKFD_INVALID) {
 		copyloop(t->client.fd, remotefd);
-		close(remotefd);
+		sock_close(remotefd);
 	}
-	close(t->client.fd);
+	sock_close(t->client.fd);
 	t->done = 1;
 	return 0;
 }
@@ -411,6 +460,13 @@ static void zero_arg(char *s) {
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+	WSADATA wsa;
+	if(WSAStartup(MAKEWORD(2, 2), &wsa)) {
+		fprintf(stderr, "error: WSAStartup failed\n");
+		return 1;
+	}
+#endif
 	int ch;
 	const char *listenip = "0.0.0.0";
 	char *p, *q;
@@ -473,11 +529,13 @@ int main(int argc, char** argv) {
 		dprintf(2, "error: -1/-w options must be used together with user/pass\n");
 		return 1;
 	}
+#ifndef _WIN32
 	signal(SIGPIPE, SIG_IGN);
+#endif
 	struct server s;
 	sblist *threads = sblist_new(sizeof (struct thread*), 8);
 	if(server_setup(&s, listenip, port)) {
-		perror("server_setup");
+		sock_perror("server_setup");
 		return 1;
 	}
 	server = &s;
@@ -496,7 +554,7 @@ int main(int argc, char** argv) {
 		}
 		curr->client = c;
 		if(!sblist_add(threads, &curr)) {
-			close(curr->client.fd);
+			sock_close(curr->client.fd);
 			free(curr);
 			oom:
 			dolog("rejecting connection due to OOM\n");
@@ -510,7 +568,7 @@ int main(int argc, char** argv) {
 		}
 		if(pthread_create(&curr->pt, a, clientthread, curr) != 0) {
 			sblist_delete(threads, sblist_getsize(threads)-1);
-			close(curr->client.fd);
+			sock_close(curr->client.fd);
 			free(curr);
 			dolog("pthread_create failed. OOM?\n");
 			usleep(FAILURE_TIMEOUT);
