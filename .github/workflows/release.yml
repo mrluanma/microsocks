@@ -15,6 +15,14 @@ env:
 jobs:
   build-windows:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            march: ""
+          - arch: x86
+            march: "-m32"
     steps:
       - uses: actions/checkout@v4
 
@@ -30,7 +38,7 @@ jobs:
 
       - name: Build
         run: |
-          "CC = gcc", "CFLAGS += -Os -s", "LDFLAGS += -static", "LIBS = -lpthread -lws2_32", "PROG = microsocks.exe" | Set-Content config.mak
+          "CC = gcc", "CFLAGS += -Os -s ${{ matrix.march }}", "LDFLAGS += -static ${{ matrix.march }}", "LIBS = -lpthread -lws2_32", "PROG = microsocks.exe" | Set-Content config.mak
           gcc --version | Select-Object -First 1
           make
 
@@ -44,19 +52,29 @@ jobs:
 
       - name: Package
         run: |
-          Copy-Item microsocks.exe microsocks-windows-x64.exe
-          Get-FileHash microsocks-windows-x64.exe -Algorithm SHA256 | ForEach-Object Hash | Out-File -Encoding ascii microsocks-windows-x64.exe.sha256
+          Copy-Item microsocks.exe microsocks-windows-${{ matrix.arch }}.exe
+          Get-FileHash microsocks-windows-${{ matrix.arch }}.exe -Algorithm SHA256 | ForEach-Object Hash | Out-File -Encoding ascii microsocks-windows-${{ matrix.arch }}.exe.sha256
 
       - uses: actions/upload-artifact@v4
         with:
-          name: microsocks-windows-x64
+          name: microsocks-windows-${{ matrix.arch }}
           path: |
-            microsocks-windows-x64.exe
-            microsocks-windows-x64.exe.sha256
+            microsocks-windows-${{ matrix.arch }}.exe
+            microsocks-windows-${{ matrix.arch }}.exe.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build-windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: microsocks-windows-*
+          merge-multiple: true
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${env:GITHUB_REF_NAME}" microsocks-windows-x64.exe microsocks-windows-x64.exe.sha256 --repo ${{ github.repository }} --title "${env:GITHUB_REF_NAME}" --generate-notes
+          gh release create "$GITHUB_REF_NAME" *.exe *.sha256 --repo ${{ github.repository }} --title "$GITHUB_REF_NAME" --generate-notes || \
+          gh release upload "$GITHUB_REF_NAME" *.exe *.sha256 --repo ${{ github.repository }} --clobber
