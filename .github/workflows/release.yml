@@ -1,0 +1,62 @@
+name: windows-release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  W64DEVKIT_VERSION: "2.11.0"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download w64devkit
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v${env:W64DEVKIT_VERSION}/w64devkit-x64-${env:W64DEVKIT_VERSION}.7z.exe" -OutFile "$env:RUNNER_TEMP\w64devkit.7z.exe"
+
+      - name: Extract w64devkit and add to PATH
+        run: |
+          & "C:\Program Files\7-Zip\7z.exe" x "$env:RUNNER_TEMP\w64devkit.7z.exe" -o"$env:RUNNER_TEMP\w64devkit" -y | Out-Null
+          $bindir = (Get-ChildItem "$env:RUNNER_TEMP\w64devkit" -Directory -Recurse -Filter bin | Select-Object -First 1).FullName
+          echo $bindir >> $env:GITHUB_PATH
+
+      - name: Build
+        run: |
+          "CC = gcc", "CFLAGS += -Os -s", "LDFLAGS += -static", "LIBS = -lpthread -lws2_32", "PROG = microsocks.exe" | Set-Content config.mak
+          gcc --version | Select-Object -First 1
+          make
+
+      - name: Smoke test
+        run: |
+          $p = Start-Process .\microsocks.exe -ArgumentList "-q -p 18080" -PassThru
+          Start-Sleep -Milliseconds 500
+          $ok = Test-NetConnection -ComputerName 127.0.0.1 -Port 18080 -InformationLevel Quiet
+          Stop-Process -Id $p.Id -Force
+          if (-not $ok) { throw "microsocks did not open port 18080" }
+
+      - name: Package
+        run: |
+          Copy-Item microsocks.exe microsocks-windows-x64.exe
+          Get-FileHash microsocks-windows-x64.exe -Algorithm SHA256 | ForEach-Object Hash | Out-File -Encoding ascii microsocks-windows-x64.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: microsocks-windows-x64
+          path: |
+            microsocks-windows-x64.exe
+            microsocks-windows-x64.exe.sha256
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${env:GITHUB_REF_NAME}" microsocks-windows-x64.exe microsocks-windows-x64.exe.sha256 --repo ${{ github.repository }} --title "${env:GITHUB_REF_NAME}" --generate-notes
