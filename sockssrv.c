@@ -22,7 +22,9 @@
 */
 
 #ifdef _WIN32
-#define _WIN32_WINNT 0x0600
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0501
+#endif
 #define WIN32_LEAN_AND_MEAN
 #endif
 #define _GNU_SOURCE
@@ -49,8 +51,65 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#define poll WSAPoll
+/* WSAPoll() is only available since Vista, so we emulate poll() via
+   select() which exists since Winsock 1.1, allowing the binary to run
+   on Windows XP. we only ever poll a couple of fds, so there's no
+   performance downside. */
+#ifndef POLLIN
+#define POLLIN 0x0001
+#define POLLERR 0x0002
+#define POLLHUP 0x0004
+struct pollfd {
+	SOCKET fd;
+	short events;
+	short revents;
+};
+#endif
+static int poll(struct pollfd *fds, unsigned nfds, int timeout_ms) {
+	fd_set rset, eset;
+	FD_ZERO(&rset);
+	FD_ZERO(&eset);
+	unsigned i;
+	for(i = 0; i < nfds; i++) {
+		fds[i].revents = 0;
+		if(fds[i].fd == SOCKFD_INVALID) continue;
+		if(fds[i].events & POLLIN) FD_SET(fds[i].fd, &rset);
+		FD_SET(fds[i].fd, &eset);
+	}
+	struct timeval tv, *ptv = 0;
+	if(timeout_ms >= 0) {
+		tv.tv_sec = timeout_ms/1000;
+		tv.tv_usec = (timeout_ms%1000)*1000;
+		ptv = &tv;
+	}
+	int ret = select(0, &rset, 0, &eset, ptv);
+	if(ret <= 0) return ret;
+	for(i = 0; i < nfds; i++) {
+		if(FD_ISSET(fds[i].fd, &rset)) fds[i].revents |= POLLIN;
+		if(FD_ISSET(fds[i].fd, &eset)) fds[i].revents |= POLLERR;
+	}
+	return ret;
+}
 #define usleep(us) Sleep(((us)+999)/1000)
+
+#if _WIN32_WINNT < 0x0600
+/* inet_ntop() is only available since Vista; getnameinfo() with
+   NI_NUMERICHOST does the same job and exists on Windows XP. */
+static const char* inet_ntop(int af, const void *src, char *dst, size_t size) {
+	union sockaddr_union sa;
+	memset(&sa, 0, sizeof sa);
+	if(af != AF_INET && af != AF_INET6) {
+		WSASetLastError(WSAEAFNOSUPPORT);
+		return 0;
+	}
+	SOCKADDR_UNION_AF(&sa) = af;
+	memcpy(SOCKADDR_UNION_ADDRESS(&sa), src, af == AF_INET ? 4 : 16);
+	if(getnameinfo((struct sockaddr*)&sa, SOCKADDR_UNION_LENGTH(&sa),
+		dst, (DWORD)size, 0, 0, NI_NUMERICHOST))
+		return 0;
+	return dst;
+}
+#endif
 
 static int dprintf(int fd, const char* fmt, ...) {
 	va_list ap;
