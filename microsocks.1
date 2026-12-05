@@ -23,6 +23,10 @@
 is a multithreaded, tiny, portable SOCKS5 server with very moderate resource
 usage that you can run on your remote boxes to tunnel connections through them,
 if for some reason SSH doesn't cut it for you.
+HTTP CONNECT clients are also supported: the protocol is auto-detected per
+connection, so SOCKS5 and HTTP CONNECT can be used on the same port. When
+user:password authorization is enabled, HTTP CONNECT clients authenticate via
+.Dq Proxy-Authorization: Basic .
 It is very lightweight, and very light on resources too: for every client, a
 thread with a low stack size is spawned. the main process basically doesn't
 consume any resources at all. It is also designed to be robust: it handles
