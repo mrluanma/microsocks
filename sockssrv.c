@@ -486,17 +486,26 @@ static sockfd http_handshake(struct thread *t, unsigned char *buf, size_t n) {
 	memcpy(h, buf, n);
 	/* read until the request headers are complete */
 	while(1) {
-		if(n >= 8 && memcmp(h, "CONNECT ", 8)) goto out;
+		if(memcmp(h, "CONNECT ", MIN(n, 8))) {
+			static const char r405[] = "HTTP/1.1 405 Method Not Allowed\r\n"
+				"Allow: CONNECT\r\nContent-Length: 0\r\n\r\n";
+			sock_write(t->client.fd, r405, sizeof r405 - 1);
+			goto out;
+		}
 		for(i = 0; i + 4 <= n; i++)
 			if(!memcmp(h+i, "\r\n\r\n", 4)) break;
 		if(i + 4 <= n) break;
-		if(n == cap) goto out;
+		if(n == cap) {
+			static const char r431[] = "HTTP/1.1 431 Request Header Fields Too Large\r\n"
+				"Content-Length: 0\r\n\r\n";
+			sock_write(t->client.fd, r431, sizeof r431 - 1);
+			goto out;
+		}
 		ssize_t r = sock_read(t->client.fd, h+n, cap-n);
 		if(r <= 0) goto out;
 		n += r;
 	}
 	h[n] = 0;
-	if(n < 8 || memcmp(h, "CONNECT ", 8)) goto out;
 	headers = strstr(h+8, "\r\n");
 	if(!headers) goto badreq;
 	headers += 2;
