@@ -4,6 +4,11 @@ MicroSocks - multithreaded, small, efficient SOCKS5 server.
 a SOCKS5 service that you can run on your remote boxes to tunnel connections
 through them, if for some reason SSH doesn't cut it for you.
 
+HTTP CONNECT clients are also supported: the protocol is auto-detected
+per connection, so SOCKS5 and HTTP CONNECT can be used on the same port.
+when user/pass auth is enabled, HTTP CONNECT clients authenticate via
+`Proxy-Authorization: Basic`.
+
 It's very lightweight, and very light on resources too:
 
 for every client, a thread with a low stack size is spawned.

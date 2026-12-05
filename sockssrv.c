@@ -39,10 +39,12 @@
 #ifndef _WIN32
 #include <poll.h>
 #include <arpa/inet.h>
+#include <strings.h>
 #else
 #include <stdarg.h>
 #include <io.h>
 #include <getopt.h>
+#define strncasecmp _strnicmp
 #endif
 #include <errno.h>
 #include <limits.h>
@@ -237,39 +239,9 @@ static struct addrinfo* addr_choose(struct addrinfo* list, union sockaddr_union*
 	return list;
 }
 
-static intptr_t connect_socks_target(unsigned char *buf, size_t n, struct client *client) {
-	if(n < 5) return -EC_GENERAL_FAILURE;
-	if(buf[0] != 5) return -EC_GENERAL_FAILURE;
-	if(buf[1] != 1) return -EC_COMMAND_NOT_SUPPORTED; /* we support only CONNECT method */
-	if(buf[2] != 0) return -EC_GENERAL_FAILURE; /* malformed packet */
-
-	int af = AF_INET;
-	size_t minlen = 4 + 4 + 2, l;
-	char namebuf[256];
+static intptr_t connect_target(const char* namebuf, unsigned short port, struct client *client) {
 	struct addrinfo* remote;
-
-	switch(buf[3]) {
-		case 4: /* ipv6 */
-			af = AF_INET6;
-			minlen = 4 + 2 + 16;
-			/* fall through */
-		case 1: /* ipv4 */
-			if(n < minlen) return -EC_GENERAL_FAILURE;
-			if(namebuf != inet_ntop(af, buf+4, namebuf, sizeof namebuf))
-				return -EC_GENERAL_FAILURE; /* malformed or too long addr */
-			break;
-		case 3: /* dns name */
-			l = buf[4];
-			minlen = 4 + 2 + l + 1;
-			if(n < 4 + 2 + l + 1) return -EC_GENERAL_FAILURE;
-			memcpy(namebuf, buf+4+1, l);
-			namebuf[l] = 0;
-			break;
-		default:
-			return -EC_ADDRESSTYPE_NOT_SUPPORTED;
-	}
-	unsigned short port;
-	port = (buf[minlen-2] << 8) | buf[minlen-1];
+	int af;
 	/* there's no suitable errorcode in rfc1928 for dns lookup failure */
 	if(resolve(namebuf, port, &remote)) return -EC_GENERAL_FAILURE;
 	struct addrinfo* raddr = addr_choose(remote, &bind_addr);
@@ -313,6 +285,41 @@ static intptr_t connect_socks_target(unsigned char *buf, size_t n, struct client
 		dolog("client[%d] %s: connected to %s:%d\n", (int)client->fd, clientname, namebuf, port);
 	}
 	return fd;
+}
+
+static intptr_t connect_socks_target(unsigned char *buf, size_t n, struct client *client) {
+	if(n < 5) return -EC_GENERAL_FAILURE;
+	if(buf[0] != 5) return -EC_GENERAL_FAILURE;
+	if(buf[1] != 1) return -EC_COMMAND_NOT_SUPPORTED; /* we support only CONNECT method */
+	if(buf[2] != 0) return -EC_GENERAL_FAILURE; /* malformed packet */
+
+	int af = AF_INET;
+	size_t minlen = 4 + 4 + 2, l;
+	char namebuf[256];
+
+	switch(buf[3]) {
+		case 4: /* ipv6 */
+			af = AF_INET6;
+			minlen = 4 + 2 + 16;
+			/* fall through */
+		case 1: /* ipv4 */
+			if(n < minlen) return -EC_GENERAL_FAILURE;
+			if(namebuf != inet_ntop(af, buf+4, namebuf, sizeof namebuf))
+				return -EC_GENERAL_FAILURE; /* malformed or too long addr */
+			break;
+		case 3: /* dns name */
+			l = buf[4];
+			minlen = 4 + 2 + l + 1;
+			if(n < 4 + 2 + l + 1) return -EC_GENERAL_FAILURE;
+			memcpy(namebuf, buf+4+1, l);
+			namebuf[l] = 0;
+			break;
+		default:
+			return -EC_ADDRESSTYPE_NOT_SUPPORTED;
+	}
+	unsigned short port;
+	port = (buf[minlen-2] << 8) | buf[minlen-1];
+	return connect_target(namebuf, port, client);
 }
 
 static int is_authed(union sockaddr_union *client, union sockaddr_union *authedip) {
@@ -426,6 +433,137 @@ static enum errorcode check_credentials(unsigned char* buf, size_t n) {
 	return EC_NOT_ALLOWED;
 }
 
+static int b64val(int c) {
+	if(c >= 'A' && c <= 'Z') return c - 'A';
+	if(c >= 'a' && c <= 'z') return c - 'a' + 26;
+	if(c >= '0' && c <= '9') return c - '0' + 52;
+	if(c == '+') return 62;
+	if(c == '/') return 63;
+	return -1;
+}
+
+static void b64decode(const char *in, char *out, size_t outcap) {
+	unsigned v = 0;
+	int bits = 0;
+	size_t o = 0;
+	for(; *in && *in != '='; in++) {
+		int d = b64val((unsigned char)*in);
+		if(d < 0) continue;
+		v = (v << 6) | d;
+		if((bits += 6) >= 8) {
+			bits -= 8;
+			if(o + 1 >= outcap) break;
+			out[o++] = (v >> bits) & 0xff;
+		}
+	}
+	out[o] = 0;
+}
+
+static char* find_hdr(char *hay, const char *needle) {
+	size_t nl = strlen(needle);
+	for(; *hay; hay++)
+		if(!strncasecmp(hay, needle, nl)) return hay;
+	return 0;
+}
+
+static sockfd http_handshake(struct thread *t, unsigned char *buf, size_t n) {
+	size_t i, cap = 16384;
+	char *h = malloc(cap + 1), *target, *headers, *p;
+	unsigned port = 443;
+	intptr_t ret = SOCKFD_INVALID;
+	if(!h) return SOCKFD_INVALID;
+	memcpy(h, buf, n);
+	/* read until the request headers are complete */
+	while(1) {
+		if(n >= 8 && memcmp(h, "CONNECT ", 8)) goto out;
+		for(i = 0; i + 4 <= n; i++)
+			if(!memcmp(h+i, "\r\n\r\n", 4)) break;
+		if(i + 4 <= n) break;
+		if(n == cap) goto out;
+		ssize_t r = sock_read(t->client.fd, h+n, cap-n);
+		if(r <= 0) goto out;
+		n += r;
+	}
+	h[n] = 0;
+	if(n < 8 || memcmp(h, "CONNECT ", 8)) goto out;
+	headers = strstr(h+8, "\r\n");
+	if(!headers) goto badreq;
+	headers += 2;
+	target = h+8;
+	p = memchr(target, ' ', headers-2-target);
+	if(!p || strncmp(p+1, "HTTP/", 5)) goto badreq;
+	*p = 0;
+	if(*target == '[') {
+		p = strchr(++target, ']');
+		if(!p || p[1] != ':') goto badreq;
+		*p = 0;
+		port = atoi(p+2);
+	} else if((p = strrchr(target, ':'))) {
+		*p = 0;
+		port = atoi(p+1);
+	}
+	if(!*target || strlen(target) > 255 || !port || port > 65535) goto badreq;
+	if(auth_user) {
+		int authed = 0;
+		if(auth_ips && !pthread_rwlock_rdlock(&auth_ips_lock)) {
+			authed = is_in_authed_list(&t->client.addr);
+			pthread_rwlock_unlock(&auth_ips_lock);
+		}
+		if(!authed) {
+			char *a = find_hdr(headers, "Proxy-Authorization:");
+			if(a) {
+				char tok[768], dec[512], expect[512];
+				a += 20;
+				while(*a == ' ' || *a == '\t') a++;
+				if(!strncasecmp(a, "Basic ", 6)) {
+					size_t tl = 0;
+					a += 6;
+					while(a[tl] && a[tl] != ' ' && a[tl] != '\t' && a[tl] != '\r' && a[tl] != '\n' && tl < sizeof tok - 1)
+						{ tok[tl] = a[tl]; tl++; }
+					tok[tl] = 0;
+					snprintf(expect, sizeof expect, "%s:%s", auth_user, auth_pass);
+					b64decode(tok, dec, sizeof dec);
+					authed = !strcmp(dec, expect);
+				}
+			}
+			if(!authed) {
+				static const char r407[] = "HTTP/1.1 407 Proxy Authentication Required\r\n"
+					"Proxy-Authenticate: Basic realm=\"microsocks\"\r\nContent-Length: 0\r\n\r\n";
+				sock_write(t->client.fd, r407, sizeof r407 - 1);
+				goto out;
+			}
+			if(auth_ips && !pthread_rwlock_wrlock(&auth_ips_lock)) {
+				if(!is_in_authed_list(&t->client.addr))
+					add_auth_ip(&t->client.addr);
+				pthread_rwlock_unlock(&auth_ips_lock);
+			}
+		}
+	}
+	ret = connect_target(target, port, &t->client);
+	if(ret < 0) {
+		static const char r502[] = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+		sock_write(t->client.fd, r502, sizeof r502 - 1);
+		ret = SOCKFD_INVALID;
+	} else {
+		static const char r200[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
+		sock_write(t->client.fd, r200, sizeof r200 - 1);
+		/* forward data the client already sent past the headers */
+		for(i += 4; i < n;) {
+			ssize_t m = sock_write((sockfd)ret, h+i, n-i);
+			if(m <= 0) { sock_close((sockfd)ret); ret = SOCKFD_INVALID; break; }
+			i += m;
+		}
+	}
+	goto out;
+	badreq: {
+		static const char r400[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+		sock_write(t->client.fd, r400, sizeof r400 - 1);
+	}
+	out:
+	free(h);
+	return (sockfd) ret;
+}
+
 static sockfd handshake(struct thread *t) {
 	unsigned char buf[1024];
 	ssize_t n;
@@ -435,6 +573,7 @@ static sockfd handshake(struct thread *t) {
 	while((n = recv(t->client.fd, (void*) buf, sizeof buf, 0)) > 0) {
 		switch(t->state) {
 			case SS_1_CONNECTED:
+				if(buf[0] != 5) return http_handshake(t, buf, n);
 				am = check_auth_method(buf, n, &t->client);
 				if(am == AM_NO_AUTH) t->state = SS_3_AUTHED;
 				else if (am == AM_USERNAME) t->state = SS_2_NEED_AUTH;
@@ -495,6 +634,7 @@ static int usage(void) {
 	dprintf(2,
 		"MicroSocks SOCKS5 Server\n"
 		"------------------------\n"
+		"SOCKS5 and HTTP CONNECT clients are auto-detected on the same port.\n"
 		"usage: microsocks -1 -q -t timeout -i listenip -p port -u user -P pass -b bindaddr -w ips\n"
 		"all arguments are optional.\n"
 		"by default listenip is 0.0.0.0 and port 1080.\n\n"
