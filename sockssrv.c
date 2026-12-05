@@ -461,8 +461,10 @@ static void b64decode(const char *in, char *out, size_t outcap) {
 
 static char* find_hdr(char *hay, const char *needle) {
 	size_t nl = strlen(needle);
-	for(; *hay; hay++)
+	while(hay && *hay) {
 		if(!strncasecmp(hay, needle, nl)) return hay;
+		if((hay = strstr(hay, "\r\n"))) hay += 2;
+	}
 	return 0;
 }
 
@@ -503,6 +505,7 @@ static sockfd http_handshake(struct thread *t, unsigned char *buf, size_t n) {
 		port = atoi(p+1);
 	}
 	if(!*target || strlen(target) > 255 || !port || port > 65535) goto badreq;
+	h[i+2] = 0; /* end of headers, so lookups don't run into the payload */
 	if(auth_user) {
 		int authed = 0;
 		if(auth_ips && !pthread_rwlock_rdlock(&auth_ips_lock)) {
