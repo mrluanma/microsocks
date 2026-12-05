@@ -468,6 +468,15 @@ static char* find_hdr(char *hay, const char *needle) {
 	return 0;
 }
 
+/* returns 0 if s is not a decimal number in the range 1-65535 */
+static unsigned parse_port(const char *s) {
+	unsigned port = 0;
+	if(!*s) return 0;
+	for(; *s; s++)
+		if(*s < '0' || *s > '9' || (port = port*10 + (*s - '0')) > 65535) return 0;
+	return port;
+}
+
 static sockfd http_handshake(struct thread *t, unsigned char *buf, size_t n) {
 	size_t i, cap = 16384;
 	char *h = malloc(cap + 1), *target, *headers, *p;
@@ -499,12 +508,12 @@ static sockfd http_handshake(struct thread *t, unsigned char *buf, size_t n) {
 		p = strchr(++target, ']');
 		if(!p || p[1] != ':') goto badreq;
 		*p = 0;
-		port = atoi(p+2);
+		port = parse_port(p+2);
 	} else if((p = strrchr(target, ':'))) {
 		*p = 0;
-		port = atoi(p+1);
+		port = parse_port(p+1);
 	}
-	if(!*target || strlen(target) > 255 || !port || port > 65535) goto badreq;
+	if(!*target || strlen(target) > 255 || !port) goto badreq;
 	h[i+2] = 0; /* end of headers, so lookups don't run into the payload */
 	if(auth_user) {
 		int authed = 0;
