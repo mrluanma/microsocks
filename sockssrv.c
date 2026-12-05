@@ -480,7 +480,7 @@ static unsigned parse_port(const char *s) {
 static sockfd http_handshake(struct thread *t, unsigned char *buf, size_t n) {
 	size_t i, cap = 16384;
 	char *h = malloc(cap + 1), *target, *headers, *p;
-	unsigned port = 443;
+	unsigned port = 0;
 	intptr_t ret = SOCKFD_INVALID;
 	if(!h) return SOCKFD_INVALID;
 	memcpy(h, buf, n);
