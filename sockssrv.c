@@ -515,18 +515,15 @@ static sockfd http_handshake(struct thread *t, unsigned char *buf, size_t n) {
 		if(!authed) {
 			char *a = find_hdr(headers, "Proxy-Authorization:");
 			if(a) {
-				char tok[768], dec[512], expect[512];
 				a += 20;
 				while(*a == ' ' || *a == '\t') a++;
 				if(!strncasecmp(a, "Basic ", 6)) {
-					size_t tl = 0;
+					size_t ul = strlen(auth_user);
 					a += 6;
-					while(a[tl] && a[tl] != ' ' && a[tl] != '\t' && a[tl] != '\r' && a[tl] != '\n' && tl < sizeof tok - 1)
-						{ tok[tl] = a[tl]; tl++; }
-					tok[tl] = 0;
-					snprintf(expect, sizeof expect, "%s:%s", auth_user, auth_pass);
-					b64decode(tok, dec, sizeof dec);
-					authed = !strcmp(dec, expect);
+					a[strcspn(a, " \t\r\n")] = 0;
+					/* decode in place, the output is never longer than the input */
+					b64decode(a, a, strlen(a) + 1);
+					authed = !strncmp(a, auth_user, ul) && a[ul] == ':' && !strcmp(a+ul+1, auth_pass);
 				}
 			}
 			if(!authed) {
