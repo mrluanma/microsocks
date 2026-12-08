@@ -19,6 +19,8 @@
   :auth-pass nil
   :bind-host nil
   :timeout 0
+  :handshake-timeout 30
+  :max-clients 0
   :quiet false
   :auth-once false
   :whitelist @{}
@@ -27,6 +29,9 @@
 (defn- log [& args]
   (unless (config :quiet)
     (eprint ;args)))
+
+# All client fibers run on one event loop, so this needs no lock.
+(var active-clients 0)
 
 (defn- usage []
   (eprint
@@ -38,6 +43,8 @@
     "-q disable logging\n"
     "-b ip  bind outgoing connections to this ip\n"
     "-t sec inactivity timeout for relayed data (0 = wait indefinitely)\n"
+    "-T sec handshake timeout, default 30 (0 = no timeout)\n"
+    "-c n   maximum concurrent clients (0 = unlimited)\n"
     "-w ips comma separated whitelist of clients that need no authentication\n"
     "-1     auth-once: whitelist a client after one successful login\n"
     "-h     show this help"))
@@ -147,19 +154,41 @@
 # bytes we have read but not yet consumed in :pending.
 
 (defn- make-reader [stream]
-  @{ :stream stream :pending "" :eof false })
+  # One absolute deadline for the whole handshake, not a per-read timer, so a
+  # client that trickles bytes cannot keep a connection alive indefinitely.
+  (def hto (config :handshake-timeout))
+  @{ :stream stream
+     :pending ""
+     :eof false
+     :timed-out false
+     :deadline (if (> hto 0) (+ (os/clock) hto) nil) })
 
 (defn- reader-fill [rdr &opt n]
   (if (rdr :eof)
     false
-    (let [data (net/read (rdr :stream) (if n n 8192))]
-      (if data
-        (do
-          (put rdr :pending (string (rdr :pending) data))
-          true)
+    (do
+      (def remaining (when (rdr :deadline) (- (rdr :deadline) (os/clock))))
+      (if (and remaining (<= remaining 0))
         (do
           (put rdr :eof true)
-          false)))))
+          (put rdr :timed-out true)
+          false)
+        (do
+          (def data
+            (if remaining
+              (try (net/read (rdr :stream) (if n n 8192) @"" remaining)
+                   ([e fib]
+                     (if (>= (os/clock) (rdr :deadline))
+                       (do (put rdr :timed-out true) nil)
+                       (propagate e fib))))
+              (net/read (rdr :stream) (if n n 8192))))
+          (if data
+            (do
+              (put rdr :pending (string (rdr :pending) data))
+              true)
+            (do
+              (put rdr :eof true)
+              false)))))))
 
 (defn- reader-take [rdr n]
   (while (and (< (length (rdr :pending)) n) (not (rdr :eof)))
@@ -446,17 +475,26 @@
 ### Client handling #######################################################
 
 (defn- handle-client [client]
-  (defer (net/close client)
-    (let [ip (client-ip client)]
-      (try
-        (let [rdr (make-reader client)
-              remote (socks-handshake rdr client ip)]
-          (when remote
-            (defer (net/close remote)
-              (relay client remote))))
-        ([e fib]
-          (when (not (config :quiet))
-            (log "client " ip ": " (string e))))))))
+  (def limit (config :max-clients))
+  (if (and (> limit 0) (>= active-clients limit))
+    (do
+      (net/close client)
+      (log "rejecting connection: client limit (" limit ") reached"))
+    (do
+      (++ active-clients)
+      (defer (-- active-clients)
+        (defer (net/close client)
+          (let [ip (client-ip client)]
+            (try
+              (let [rdr (make-reader client)
+                    remote (socks-handshake rdr client ip)]
+                (if remote
+                  (defer (net/close remote)
+                    (relay client remote))
+                  (when (rdr :timed-out)
+                    (log "client " ip ": handshake timed out"))))
+              ([e fib]
+                (log "client " ip ": " (string e))))))))))
 
 ### Command line ##########################################################
 
@@ -488,6 +526,12 @@
           "1" (do (put config :auth-once true) (set i (inc i)))
           "t" (let [[v ni] (option-value args i flag inline)]
                 (put config :timeout (scan-number v))
+                (set i ni))
+          "T" (let [[v ni] (option-value args i flag inline)]
+                (put config :handshake-timeout (scan-number v))
+                (set i ni))
+          "c" (let [[v ni] (option-value args i flag inline)]
+                (put config :max-clients (scan-number v))
                 (set i ni))
           "p" (let [[v ni] (option-value args i flag inline)]
                 (put config :port (scan-number v))
