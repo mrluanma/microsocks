@@ -9,6 +9,31 @@ per connection, so SOCKS5 and HTTP CONNECT can be used on the same port.
 when user/pass auth is enabled, HTTP CONNECT clients authenticate via
 `Proxy-Authorization: Basic`.
 
+Janet implementation
+--------------------
+
+`microsocks.janet` is a standalone, pure-Janet port of this server. It uses
+Janet's event loop (one lightweight task fiber per connection) instead of OS
+threads, and offers the same features and command-line options as the C
+version:
+
+```
+janet microsocks.janet [-1] [-q] [-t timeout] [-i listenip] [-p port] \
+                       [-u user] [-P passw] [-b bindaddr] [-w wl]
+```
+
+For example, to listen on port 1080 with authentication:
+
+```
+janet microsocks.janet -p 1080 -u user -P password
+```
+
+SOCKS5 (no auth and username/password), HTTP CONNECT (with Basic proxy auth),
+IPv4/IPv6/domain targets, CONNECT-only command support, `-t` inactivity
+timeout, `-b` outgoing bind address, `-w` whitelist, and `-1` auth-once are
+all supported. Run `janet microsocks.janet -h` for the full option list.
+Requires a Janet build with networking support (tested with Janet 1.43).
+
 It's very lightweight, and very light on resources too:
 
 for every client, a thread with a low stack size is spawned.
