@@ -458,30 +458,35 @@
 ### Relaying ##############################################################
 
 # One direction of the data pump. When one direction ends, cancel the other.
-(defn- pump [src dst peer-box done]
+# `prelude` is payload the client already sent during the handshake that the
+# buffered reader pulled into :pending; forward it before streaming.
+(defn- pump [src dst peer-box done &opt prelude]
   (defer (ev/give done :done)
     (try
-      (while true
-        (def buf @"")
-        (def got (if (> (config :timeout) 0)
-                   (net/read src 16384 buf (config :timeout))
-                   (net/read src 16384 buf)))
-        (if (or (nil? got) (= 0 (length got)))
-          (break))
-        (net/write dst got))
+      (do
+        (when (and prelude (> (length prelude) 0))
+          (net/write dst prelude))
+        (while true
+          (def buf @"")
+          (def got (if (> (config :timeout) 0)
+                     (net/read src 16384 buf (config :timeout))
+                     (net/read src 16384 buf)))
+          (if (or (nil? got) (= 0 (length got)))
+            (break))
+          (net/write dst got)))
       ([e fib] nil)))
   (when-let [peer (get peer-box 0)]
     (def st (fiber/status peer))
     (when (or (= st :new) (= st :pending))
       (ev/cancel peer :peer-closed))))
 
-(defn- relay [client remote]
+(defn- relay [client remote prelude]
   (def done (ev/chan 2))
   # Keep task errors away from the root supervisor (no error spam on cancel).
   (def supervisor (ev/chan 16))
   (def box-a @[nil])
   (def box-b @[nil])
-  (def fa (ev/go (fn [] (pump client remote box-b done)) nil supervisor))
+  (def fa (ev/go (fn [] (pump client remote box-b done prelude)) nil supervisor))
   (def fb (ev/go (fn [] (pump remote client box-a done)) nil supervisor))
   (put box-a 0 fa)
   (put box-b 0 fb)
@@ -511,7 +516,7 @@
                     remote (socks-handshake rdr client ip)]
                 (if remote
                   (defer (net/close remote)
-                    (relay client remote))
+                    (relay client remote (rdr :pending)))
                   (when (rdr :timed-out)
                     (log "client " ip ": handshake timed out"))))
               ([e fib]
