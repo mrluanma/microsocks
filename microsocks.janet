@@ -139,6 +139,10 @@
     (and (string/find "unreachable" m) (string/find "host" m)) EC-HOST-UNREACHABLE
     (string/find "unreachable" m) EC-NET-UNREACHABLE
     (or (string/find "address family" m) (string/find "not supported" m)) EC-ADDRESSTYPE-NOT-SUPPORTED
+    # Name resolution failures (gai_strerror wording varies by platform).
+    (or (string/find "nodename" m) (string/find "name or service" m)
+        (string/find "not known" m) (string/find "no address associated" m)
+        (string/find "temporary failure" m)) EC-HOST-UNREACHABLE
     true EC-GENERAL-FAILURE))
 
 (defn- connect-target [host port]
