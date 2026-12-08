@@ -34,6 +34,12 @@ timeout, `-b` outgoing bind address, `-w` whitelist, and `-1` auth-once are
 all supported. Run `janet microsocks.janet -h` for the full option list.
 Requires a Janet build with networking support (tested with Janet 1.43).
 
+An `aarch64-linux-gnu` release build that embeds the Janet runtime is provided
+as `microsocks-arm64-linux` (~640 KB, stripped; dynamically linked against
+glibc, no Janet installation needed on the target). Rebuild it with
+`./build-arm64-linux.sh`, which requires Zig and a built Janet checkout (set
+`JANET_SRC` if it is not at `../janet`).
+
 It's very lightweight, and very light on resources too:
 
 for every client, a thread with a low stack size is spawned.
