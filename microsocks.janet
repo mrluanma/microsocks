@@ -143,9 +143,26 @@
 
 (defn- connect-target [host port]
   # Returns [stream nil] on success or [nil error-code] on failure.
-  (try
-    [(net/connect host port :stream (config :bind-host) nil) nil]
-    ([e] [nil (map-connect-error e)])))
+  # net/connect only tries the first resolved address, so resolve here and
+  # walk the full getaddrinfo list, falling back on connect failures.
+  (def [addrs rerr] (try [(net/address host port :stream true) nil]
+                         ([e] [nil e])))
+  (if (not addrs)
+    [nil (map-connect-error rerr)]
+    (do
+      (var stream nil)
+      (var lasterr nil)
+      (each a addrs
+        (when (not stream)
+          (def [ip _] (net/address-unpack a))
+          (def [s e] (try [(net/connect ip port :stream (config :bind-host) nil) nil]
+                          ([err] [nil err])))
+          (if s
+            (set stream s)
+            (set lasterr e))))
+      (if stream
+        [stream nil]
+        [nil (map-connect-error lasterr)]))))
 
 ### Buffered reads ########################################################
 
