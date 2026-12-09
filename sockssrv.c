@@ -40,6 +40,9 @@
 #include <poll.h>
 #include <arpa/inet.h>
 #include <strings.h>
+#ifdef __linux__
+#include <fcntl.h>
+#endif
 #else
 #include <stdarg.h>
 #include <io.h>
@@ -385,6 +388,67 @@ static void send_error(sockfd fd, enum errorcode ec) {
 	sock_write(fd, buf, 10);
 }
 
+#ifdef __linux__
+#ifndef SPLICE_BUFSZ
+#define SPLICE_BUFSZ (1 << 18)
+#endif
+/* zero-copy relay: splice() moves data between the sockets through a kernel
+   pipe without touching userspace. */
+static int copyloop_splice(sockfd fd1, sockfd fd2) {
+	int pfd[2];
+	if(pipe(pfd) < 0) return -1;
+	fcntl(pfd[0], F_SETPIPE_SZ, SPLICE_BUFSZ);
+	struct pollfd fds[2] = {
+		[0] = {.fd = fd1, .events = POLLIN},
+		[1] = {.fd = fd2, .events = POLLIN},
+	};
+	int dead[2] = {0, 0};
+	while(1) {
+		if(dead[0] && dead[1]) goto done;
+		fds[0].events = dead[0] ? 0 : POLLIN;
+		fds[1].events = dead[1] ? 0 : POLLIN;
+		switch(poll(fds, 2, timeout ? timeout*1000 : -1)) {
+			case 0:
+				goto done;
+			case -1:
+				if(sock_errno() == EINTR || sock_errno() == EAGAIN) continue;
+				else goto done;
+		}
+		int i;
+		for(i = 0; i < 2; i++) {
+			if(dead[i]) continue;
+			if(!(fds[i].revents & (POLLIN|POLLERR|POLLHUP))) continue;
+			sockfd infd = fds[i].fd, outfd = fds[1-i].fd;
+			ssize_t n = splice(infd, NULL, pfd[1], NULL, SPLICE_BUFSZ,
+			                   SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+			if(n < 0 && errno == EAGAIN) continue;
+			if(n <= 0) {
+				/* half-close: stop reading src but keep relaying the
+				   other direction until it too ends. */
+				dead[i] = 1;
+				shutdown(outfd, SHUT_WR);
+				continue;
+			}
+			while(n > 0) {
+				ssize_t m = splice(pfd[0], NULL, outfd, NULL, n,
+				                   SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+				if(m < 0 && errno == EAGAIN) {
+					struct pollfd wf = { .fd = outfd, .events = POLLOUT };
+					if(poll(&wf, 1, -1) <= 0) goto done;
+					continue;
+				}
+				if(m <= 0) goto done;
+				n -= m;
+			}
+		}
+	}
+done:
+	close(pfd[0]);
+	close(pfd[1]);
+	return 0;
+}
+#endif
+
 static void copyloop(sockfd fd1, sockfd fd2) {
 	struct pollfd fds[2] = {
 		[0] = {.fd = fd1, .events = POLLIN},
@@ -627,7 +691,10 @@ static void* clientthread(void *data) {
 	struct thread *t = data;
 	sockfd remotefd = handshake(t);
 	if(remotefd != SOCKFD_INVALID) {
-		copyloop(t->client.fd, remotefd);
+#ifdef __linux__
+		if(copyloop_splice(t->client.fd, remotefd) < 0)
+#endif
+			copyloop(t->client.fd, remotefd);
 		sock_close(remotefd);
 	}
 	sock_close(t->client.fd);
