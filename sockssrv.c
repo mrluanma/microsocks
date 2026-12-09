@@ -417,7 +417,7 @@ static int copyloop_splice(sockfd fd1, sockfd fd2) {
 		int i;
 		for(i = 0; i < 2; i++) {
 			if(dead[i]) continue;
-			if(!(fds[i].revents & (POLLIN|POLLERR|POLLHUP))) continue;
+			if(!(fds[i].revents & (POLLIN|POLLERR|POLLHUP|POLLNVAL))) continue;
 			sockfd infd = fds[i].fd, outfd = fds[1-i].fd;
 			ssize_t n = splice(infd, NULL, pfd[1], NULL, SPLICE_BUFSZ,
 			                   SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
@@ -454,8 +454,11 @@ static void copyloop(sockfd fd1, sockfd fd2) {
 		[0] = {.fd = fd1, .events = POLLIN},
 		[1] = {.fd = fd2, .events = POLLIN},
 	};
+	int dead[2] = {0, 0};
 
-	while(1) {
+	while(!(dead[0] && dead[1])) {
+		fds[0].events = dead[0] ? 0 : POLLIN;
+		fds[1].events = dead[1] ? 0 : POLLIN;
 		switch(poll(fds, 2, timeout ? timeout*1000 : -1)) {
 			case 0:
 				return;
@@ -464,18 +467,28 @@ static void copyloop(sockfd fd1, sockfd fd2) {
 				else sock_perror("poll");
 				return;
 		}
-		sockfd infd = (fds[0].revents & POLLIN) ? fd1 : fd2;
-		sockfd outfd = infd == fd2 ? fd1 : fd2;
-		/* since the biggest stack consumer in the entire code is
-		   libc's getaddrinfo(), we can safely use at least half the
-		   available stacksize to improve throughput. */
-		char buf[MIN(16*1024, THREAD_STACK_SIZE/2)];
-		ssize_t sent = 0, n = sock_read(infd, buf, sizeof buf);
-		if(n <= 0) return;
-		while(sent < n) {
-			ssize_t m = sock_write(outfd, buf+sent, n-sent);
-			if(m < 0) return;
-			sent += m;
+		int i;
+		for(i = 0; i < 2; i++) {
+			if(dead[i] || !(fds[i].revents & (POLLIN|POLLERR|POLLHUP|POLLNVAL))) continue;
+			sockfd infd = fds[i].fd, outfd = fds[1-i].fd;
+			/* since the biggest stack consumer in the entire code is
+			   libc's getaddrinfo(), we can safely use at least half the
+			   available stacksize to improve throughput. */
+			char buf[MIN(16*1024, THREAD_STACK_SIZE/2)];
+			ssize_t sent = 0, n = sock_read(infd, buf, sizeof buf);
+			if(n <= 0) {
+				/* half-close: propagate EOF to the peer but keep
+				   relaying the other direction until it too ends. */
+				dead[i] = 1;
+				shutdown(outfd, SHUT_WR);
+				continue;
+			}
+			while(sent < n) {
+				ssize_t m = sock_write(outfd, buf+sent, n-sent);
+				if(m < 0) return;
+				sent += m;
+			}
+			break;
 		}
 	}
 }
