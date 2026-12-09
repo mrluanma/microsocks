@@ -457,11 +457,13 @@
 
 ### Relaying ##############################################################
 
-# One direction of the data pump. When one direction ends, cancel the other.
+# One direction of the data pump. On clean src EOF, propagate a half-close to
+# dst and report :eof so the other direction can drain to its own end; on a
+# write failure report :error, which makes the relay tear down both sides.
 # `prelude` is payload the client already sent during the handshake that the
 # buffered reader pulled into :pending; forward it before streaming.
-(defn- pump [src dst peer-box done &opt prelude]
-  (defer (ev/give done :done)
+(defn- pump [src dst done &opt prelude]
+  (def res
     (try
       (do
         (when (and prelude (> (length prelude) 0))
@@ -479,12 +481,12 @@
                      (net/read src 262144 buf)))
           (if (or (nil? got) (= 0 (length got)))
             (break))
-          (net/write dst got)))
-      ([e fib] nil)))
-  (when-let [peer (get peer-box 0)]
-    (def st (fiber/status peer))
-    (when (or (= st :new) (= st :pending))
-      (ev/cancel peer :peer-closed))))
+          (net/write dst got))
+        :eof)
+      ([e fib] :error)))
+  (when (= res :eof)
+    (try (net/shutdown dst :w) ([e fib] nil)))
+  (ev/give done res))
 
 # Path to a janet-splice .so; when set, relay uses blocking splice(2) on a
 # dedicated OS thread instead of the userspace copy pumps (Linux only).
@@ -502,19 +504,18 @@
       (def done (ev/chan 2))
       # Keep task errors away from the root supervisor (no error spam on cancel).
       (def supervisor (ev/chan 16))
-      (def box-a @[nil])
-      (def box-b @[nil])
-      (def fa (ev/go (fn [] (pump client remote box-b done prelude)) nil supervisor))
-      (def fb (ev/go (fn [] (pump remote client box-a done)) nil supervisor))
-      (put box-a 0 fa)
-      (put box-b 0 fb)
-      (ev/take done)
-      (when-let [f (get box-a 0)]
-        (when (or (= (fiber/status f) :new) (= (fiber/status f) :pending))
-          (ev/cancel f :closing)))
-      (when-let [f (get box-b 0)]
-        (when (or (= (fiber/status f) :new) (= (fiber/status f) :pending))
-          (ev/cancel f :closing))))))
+      (def fa (ev/go (fn [] (pump client remote done prelude)) nil supervisor))
+      (def fb (ev/go (fn [] (pump remote client done)) nil supervisor))
+      (var finished 0)
+      (while (< finished 2)
+        (if (= :error (ev/take done))
+          (do
+            # Write failure on one side: the other direction is dead too.
+            (each f [fa fb]
+              (when (or (= (fiber/status f) :new) (= (fiber/status f) :pending))
+                (ev/cancel f :closing)))
+            (break))
+          (++ finished))))))
 
 ### Client handling #######################################################
 

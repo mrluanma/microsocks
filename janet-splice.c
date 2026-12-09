@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #define CHUNK (1 << 20)
@@ -29,19 +30,27 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
     if (pipe(pfd)) janet_panic("pipe failed");
     fcntl(pfd[0], F_SETPIPE_SZ, CHUNK); /* best effort; stays 64K if denied */
 
-    for (;;) {
+    int dead[2] = {0, 0};
+    while (!(dead[0] && dead[1])) {
         struct pollfd fds[2] = {
-            { .fd = a, .events = POLLIN },
-            { .fd = b, .events = POLLIN },
+            { .fd = a, .events = dead[0] ? 0 : POLLIN },
+            { .fd = b, .events = dead[1] ? 0 : POLLIN },
         };
         if (poll(fds, 2, timeout_ms) <= 0) break; /* inactivity or error */
         for (int i = 0; i < 2; i++) {
-            if (!(fds[i].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+            if (dead[i]) continue;
+            if (!(fds[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) continue;
             int src = fds[i].fd, dst = fds[1 - i].fd;
             ssize_t n = splice(src, NULL, pfd[1], NULL, CHUNK,
                                SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
             if (n < 0 && errno == EAGAIN) continue; /* raced; repoll */
-            if (n <= 0) goto done; /* EOF or real error */
+            if (n <= 0) {
+                /* half-close: stop reading src but keep relaying the
+                   other direction until it too ends */
+                dead[i] = 1;
+                shutdown(dst, SHUT_WR);
+                continue;
+            }
             while (n > 0) {
                 ssize_t m = splice(pfd[0], NULL, dst, NULL, (size_t) n,
                                    SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
