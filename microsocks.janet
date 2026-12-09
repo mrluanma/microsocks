@@ -486,23 +486,35 @@
     (when (or (= st :new) (= st :pending))
       (ev/cancel peer :peer-closed))))
 
+# Path to a janet-splice .so; when set, relay uses blocking splice(2) on a
+# dedicated OS thread instead of the userspace copy pumps (Linux only).
+(def- splice-path (os/getenv "MICROSOCKS_SPLICE"))
+
 (defn- relay [client remote prelude]
-  (def done (ev/chan 2))
-  # Keep task errors away from the root supervisor (no error spam on cancel).
-  (def supervisor (ev/chan 16))
-  (def box-a @[nil])
-  (def box-b @[nil])
-  (def fa (ev/go (fn [] (pump client remote box-b done prelude)) nil supervisor))
-  (def fb (ev/go (fn [] (pump remote client box-a done)) nil supervisor))
-  (put box-a 0 fa)
-  (put box-b 0 fb)
-  (ev/take done)
-  (when-let [f (get box-a 0)]
-    (when (or (= (fiber/status f) :new) (= (fiber/status f) :pending))
-      (ev/cancel f :closing)))
-  (when-let [f (get box-b 0)]
-    (when (or (= (fiber/status f) :new) (= (fiber/status f) :pending))
-      (ev/cancel f :closing))))
+  (if splice-path
+    (do
+      (when (and prelude (> (length prelude) 0))
+        (net/write remote prelude))
+      (ev/do-thread
+        ((get-in (native splice-path) ['relay :value])
+         client remote (config :timeout))))
+    (do
+      (def done (ev/chan 2))
+      # Keep task errors away from the root supervisor (no error spam on cancel).
+      (def supervisor (ev/chan 16))
+      (def box-a @[nil])
+      (def box-b @[nil])
+      (def fa (ev/go (fn [] (pump client remote box-b done prelude)) nil supervisor))
+      (def fb (ev/go (fn [] (pump remote client box-a done)) nil supervisor))
+      (put box-a 0 fa)
+      (put box-b 0 fb)
+      (ev/take done)
+      (when-let [f (get box-a 0)]
+        (when (or (= (fiber/status f) :new) (= (fiber/status f) :pending))
+          (ev/cancel f :closing)))
+      (when-let [f (get box-b 0)]
+        (when (or (= (fiber/status f) :new) (= (fiber/status f) :pending))
+          (ev/cancel f :closing))))))
 
 ### Client handling #######################################################
 
