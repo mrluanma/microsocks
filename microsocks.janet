@@ -466,11 +466,17 @@
       (do
         (when (and prelude (> (length prelude) 0))
           (net/write dst prelude))
+        # Reuse one buffer and read large chunks: per-op cost (fiber switch,
+        # ev registration, allocation) dominates at loopback speeds. 256K is
+        # near the throughput plateau while keeping per-connection memory at
+        # ~512K. net/read returns early on partial data, so latency is kept.
+        (def buf @"")
+        (def tmo (config :timeout))
         (while true
-          (def buf @"")
-          (def got (if (> (config :timeout) 0)
-                     (net/read src 16384 buf (config :timeout))
-                     (net/read src 16384 buf)))
+          (buffer/clear buf)
+          (def got (if (> tmo 0)
+                     (net/read src 262144 buf tmo)
+                     (net/read src 262144 buf)))
           (if (or (nil? got) (= 0 (length got)))
             (break))
           (net/write dst got)))
