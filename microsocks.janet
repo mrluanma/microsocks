@@ -233,23 +233,24 @@
 
 ### HTTP CONNECT support ##################################################
 
-(defn- b64val [c]
-  (cond
-    (and (>= c 65) (<= c 90)) (- c 65)
-    (and (>= c 97) (<= c 122)) (+ (- c 97) 26)
-    (and (>= c 48) (<= c 57)) (+ (- c 48) 52)
-    (= c 43) 62
-    (= c 47) 63
-    true -1))
+# Janet has no char type: bytes are just integers, so the alphabet constant
+# doubles as the definition of every byte value below.
+(def- b64-alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+(def- b64-pad (first "="))
+
+# Byte -> 6-bit value for each base64 alphabet byte, nil when not in it.
+# Janet tables are callable, so this still reads as `(b64val b)` at the call site.
+(def- b64val
+  (tabseq [[v b] :pairs (string/bytes b64-alphabet)] b v))
 
 (defn- b64decode [s]
   (def out @"")
   (var acc 0)
   (var bits 0)
   (each b (string/bytes s)
-    (when (= b 61) (break)) # '=' padding
+    (when (= b b64-pad) (break))
     (def v (b64val b))
-    (when (>= v 0)
+    (when v
       (set acc (bor (blshift acc 6) v))
       (+= bits 6)
       (when (>= bits 8)
