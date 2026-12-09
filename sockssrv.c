@@ -48,6 +48,11 @@
 #include <io.h>
 #include <getopt.h>
 #define strncasecmp _strnicmp
+#ifndef SHUT_WR
+#define SHUT_RD SD_RECEIVE
+#define SHUT_WR SD_SEND
+#define SHUT_RDWR SD_BOTH
+#endif
 #endif
 #include <errno.h>
 #include <limits.h>
@@ -64,6 +69,8 @@
 #define POLLIN 0x0001
 #define POLLERR 0x0002
 #define POLLHUP 0x0004
+#define POLLNVAL 0x0008
+#define POLLOUT 0x0010
 struct pollfd {
 	SOCKET fd;
 	short events;
