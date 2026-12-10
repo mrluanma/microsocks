@@ -38,7 +38,7 @@ jobs:
 
       - name: Build
         run: |
-          "CC = gcc", "CFLAGS += -Os -s ${{ matrix.march }}", "LDFLAGS += -static ${{ matrix.march }}", "LIBS = -lpthread -lws2_32", "PROG = microsocks.exe" | Set-Content config.mak
+          "CC = gcc", "CFLAGS += -Os ${{ matrix.march }}", "LDFLAGS += -static -s ${{ matrix.march }}", "LIBS = -lpthread -lws2_32", "PROG = microsocks.exe" | Set-Content config.mak
           gcc --version | Select-Object -First 1
           make
 
