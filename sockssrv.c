@@ -405,6 +405,7 @@ static int copyloop_splice(sockfd fd1, sockfd fd2) {
 	int pfd[2];
 	if(pipe(pfd) < 0) return -1;
 	fcntl(pfd[0], F_SETPIPE_SZ, SPLICE_BUFSZ);
+	sockfd sfds[2] = {fd1, fd2};
 	struct pollfd fds[2] = {
 		[0] = {.fd = fd1, .events = POLLIN},
 		[1] = {.fd = fd2, .events = POLLIN},
@@ -412,8 +413,6 @@ static int copyloop_splice(sockfd fd1, sockfd fd2) {
 	int dead[2] = {0, 0};
 	while(1) {
 		if(dead[0] && dead[1]) goto done;
-		fds[0].events = dead[0] ? 0 : POLLIN;
-		fds[1].events = dead[1] ? 0 : POLLIN;
 		switch(poll(fds, 2, timeout ? timeout*1000 : -1)) {
 			case 0:
 				goto done;
@@ -425,14 +424,18 @@ static int copyloop_splice(sockfd fd1, sockfd fd2) {
 		for(i = 0; i < 2; i++) {
 			if(dead[i]) continue;
 			if(!(fds[i].revents & (POLLIN|POLLERR|POLLHUP|POLLNVAL))) continue;
-			sockfd infd = fds[i].fd, outfd = fds[1-i].fd;
+			sockfd infd = sfds[i], outfd = sfds[1-i];
 			ssize_t n = splice(infd, NULL, pfd[1], NULL, SPLICE_BUFSZ,
 			                   SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
 			if(n < 0 && errno == EAGAIN) continue;
 			if(n <= 0) {
 				/* half-close: stop reading src but keep relaying the
-				   other direction until it too ends. */
+				   other direction until it too ends. the fd is dropped
+				   from the poll set because POLLERR/POLLHUP/POLLNVAL
+				   are reported unconditionally and would make poll()
+				   return instantly, spinning at 100% cpu. */
 				dead[i] = 1;
+				fds[i].fd = SOCKFD_INVALID;
 				shutdown(outfd, SHUT_WR);
 				continue;
 			}
@@ -457,6 +460,7 @@ done:
 #endif
 
 static void copyloop(sockfd fd1, sockfd fd2) {
+	sockfd sfds[2] = {fd1, fd2};
 	struct pollfd fds[2] = {
 		[0] = {.fd = fd1, .events = POLLIN},
 		[1] = {.fd = fd2, .events = POLLIN},
@@ -464,8 +468,6 @@ static void copyloop(sockfd fd1, sockfd fd2) {
 	int dead[2] = {0, 0};
 
 	while(!(dead[0] && dead[1])) {
-		fds[0].events = dead[0] ? 0 : POLLIN;
-		fds[1].events = dead[1] ? 0 : POLLIN;
 		switch(poll(fds, 2, timeout ? timeout*1000 : -1)) {
 			case 0:
 				return;
@@ -477,7 +479,7 @@ static void copyloop(sockfd fd1, sockfd fd2) {
 		int i;
 		for(i = 0; i < 2; i++) {
 			if(dead[i] || !(fds[i].revents & (POLLIN|POLLERR|POLLHUP|POLLNVAL))) continue;
-			sockfd infd = fds[i].fd, outfd = fds[1-i].fd;
+			sockfd infd = sfds[i], outfd = sfds[1-i];
 			/* since the biggest stack consumer in the entire code is
 			   libc's getaddrinfo(), we can safely use at least half the
 			   available stacksize to improve throughput. */
@@ -485,8 +487,13 @@ static void copyloop(sockfd fd1, sockfd fd2) {
 			ssize_t sent = 0, n = sock_read(infd, buf, sizeof buf);
 			if(n <= 0) {
 				/* half-close: propagate EOF to the peer but keep
-				   relaying the other direction until it too ends. */
+				   relaying the other direction until it too ends. the
+				   fd is dropped from the poll set because POLLERR/
+				   POLLHUP/POLLNVAL are reported unconditionally and
+				   would make poll() return instantly, spinning at
+				   100% cpu. */
 				dead[i] = 1;
+				fds[i].fd = SOCKFD_INVALID;
 				shutdown(outfd, SHUT_WR);
 				continue;
 			}
