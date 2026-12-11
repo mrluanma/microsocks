@@ -32,15 +32,19 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
 
     int dead[2] = {0, 0};
     while (!(dead[0] && dead[1])) {
+        /* dead fds are dropped from the poll set (fd = -1): POLLERR, POLLHUP
+           and POLLNVAL are reported unconditionally in revents, so a dead peer
+           kept in the set would wake poll() instantly on every iteration and
+           spin at 100% cpu. */
         struct pollfd fds[2] = {
-            { .fd = a, .events = dead[0] ? 0 : POLLIN },
-            { .fd = b, .events = dead[1] ? 0 : POLLIN },
+            { .fd = dead[0] ? -1 : a, .events = POLLIN },
+            { .fd = dead[1] ? -1 : b, .events = POLLIN },
         };
         if (poll(fds, 2, timeout_ms) <= 0) break; /* inactivity or error */
         for (int i = 0; i < 2; i++) {
             if (dead[i]) continue;
             if (!(fds[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) continue;
-            int src = fds[i].fd, dst = fds[1 - i].fd;
+            int src = i ? b : a, dst = i ? a : b;
             ssize_t n = splice(src, NULL, pfd[1], NULL, CHUNK,
                                SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
             if (n < 0 && errno == EAGAIN) continue; /* raced; repoll */
