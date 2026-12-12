@@ -399,20 +399,50 @@ static void send_error(sockfd fd, enum errorcode ec) {
 #ifndef SPLICE_BUFSZ
 #define SPLICE_BUFSZ (1 << 18)
 #endif
-/* zero-copy relay: splice() moves data between the sockets through a kernel
-   pipe without touching userspace. */
+/* zero-copy relay: splice() moves data between the sockets through kernel
+   pipes (one per direction) without touching userspace.
+   SPLICE_F_NONBLOCK only keeps splice() from waiting on the pipes; with
+   the sockets in blocking mode a congested destination would still park
+   the thread inside the kernel until the send buffer drains, stalling
+   both directions and bypassing the inactivity timeout. so the relay
+   runs with both sockets non-blocking and lets poll() alone decide when
+   to wait: reads are gated on pipe space, writes on POLLOUT. */
 static int copyloop_splice(sockfd fd1, sockfd fd2) {
-	int pfd[2];
-	if(pipe(pfd) < 0) return -1;
-	fcntl(pfd[0], F_SETPIPE_SZ, SPLICE_BUFSZ);
+	int pfd[2][2], i;
+	if(pipe(pfd[0]) < 0) return -1;
+	if(pipe(pfd[1]) < 0) {
+		close(pfd[0][0]);
+		close(pfd[0][1]);
+		return -1;
+	}
+	fcntl(pfd[0][0], F_SETPIPE_SZ, SPLICE_BUFSZ);
+	fcntl(pfd[1][0], F_SETPIPE_SZ, SPLICE_BUFSZ);
 	sockfd sfds[2] = {fd1, fd2};
-	struct pollfd fds[2] = {
-		[0] = {.fd = fd1, .events = POLLIN},
-		[1] = {.fd = fd2, .events = POLLIN},
-	};
-	int dead[2] = {0, 0};
-	while(1) {
-		if(dead[0] && dead[1]) goto done;
+	int fl[2] = { fcntl(fd1, F_GETFL), fcntl(fd2, F_GETFL) };
+	if(fl[0] < 0 || fl[1] < 0
+	   || fcntl(fd1, F_SETFL, fl[0] | O_NONBLOCK) < 0
+	   || fcntl(fd2, F_SETFL, fl[1] | O_NONBLOCK) < 0)
+		goto fail;
+	int dead[2] = {0, 0}, flushed[2] = {0, 0};
+	size_t pending[2] = {0, 0};
+	while(!(dead[0] && pending[0] == 0 && dead[1] && pending[1] == 0)) {
+		/* fds[0] is fd1, fds[1] is fd2. direction 0 is fd1->fd2 (pipe 0),
+		   direction 1 is fd2->fd1 (pipe 1). a direction asks for POLLIN
+		   on its source while its pipe has room, and for POLLOUT on its
+		   destination while the pipe holds undelivered data. an fd with
+		   no events is dropped from the poll set (fd = SOCKFD_INVALID)
+		   because POLLERR/POLLHUP/POLLNVAL are reported unconditionally
+		   and would make poll() return instantly, spinning at 100% cpu. */
+		struct pollfd fds[2] = {
+			[0] = {.fd = fd1},
+			[1] = {.fd = fd2},
+		};
+		if(!dead[0] && pending[0] < SPLICE_BUFSZ) fds[0].events |= POLLIN;
+		if(pending[0])                            fds[1].events |= POLLOUT;
+		if(!dead[1] && pending[1] < SPLICE_BUFSZ) fds[1].events |= POLLIN;
+		if(pending[1])                            fds[0].events |= POLLOUT;
+		if(!fds[0].events) fds[0].fd = SOCKFD_INVALID;
+		if(!fds[1].events) fds[1].fd = SOCKFD_INVALID;
 		switch(poll(fds, 2, timeout ? timeout*1000 : -1)) {
 			case 0:
 				goto done;
@@ -420,42 +450,71 @@ static int copyloop_splice(sockfd fd1, sockfd fd2) {
 				if(sock_errno() == EINTR || sock_errno() == EAGAIN) continue;
 				else goto done;
 		}
-		int i;
+		/* an fd that reports only error conditions gives us nothing to
+		   consume, so poll() would return instantly every iteration */
+		if((fds[0].revents && !(fds[0].revents & (POLLIN|POLLOUT)))
+		   || (fds[1].revents && !(fds[1].revents & (POLLIN|POLLOUT))))
+			goto done;
 		for(i = 0; i < 2; i++) {
-			if(dead[i]) continue;
-			if(!(fds[i].revents & (POLLIN|POLLERR|POLLHUP|POLLNVAL))) continue;
 			sockfd infd = sfds[i], outfd = sfds[1-i];
-			ssize_t n = splice(infd, NULL, pfd[1], NULL, SPLICE_BUFSZ,
-			                   SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-			if(n < 0 && errno == EAGAIN) continue;
-			if(n <= 0) {
-				/* half-close: stop reading src but keep relaying the
-				   other direction until it too ends. the fd is dropped
-				   from the poll set because POLLERR/POLLHUP/POLLNVAL
-				   are reported unconditionally and would make poll()
-				   return instantly, spinning at 100% cpu. */
-				dead[i] = 1;
-				fds[i].fd = SOCKFD_INVALID;
-				shutdown(outfd, SHUT_WR);
-				continue;
-			}
-			while(n > 0) {
-				ssize_t m = splice(pfd[0], NULL, outfd, NULL, n,
-				                   SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-				if(m < 0 && errno == EAGAIN) {
-					struct pollfd wf = { .fd = outfd, .events = POLLOUT };
-					if(poll(&wf, 1, -1) <= 0) goto done;
-					continue;
+			ssize_t n;
+			if(!dead[i] && pending[i] < SPLICE_BUFSZ
+			   && (fds[i].revents & POLLIN)) {
+				do {
+					n = splice(infd, NULL, pfd[i][1], NULL,
+					           SPLICE_BUFSZ - pending[i],
+					           SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+				} while(n < 0 && errno == EINTR);
+				if(n < 0 && (errno == ENOSYS || errno == EINVAL
+				             || errno == EPERM || errno == EOPNOTSUPP)) {
+					if(pending[0] == 0 && pending[1] == 0)
+						goto unsupported;
+					goto done;
 				}
+				if(n > 0) {
+					pending[i] += (size_t) n;
+				} else if(n == 0 || errno != EAGAIN) {
+					/* half-close (or a read error, treated like one):
+					   stop reading src, flush the pipe below, then
+					   propagate EOF; keep relaying the other
+					   direction until it too ends */
+					dead[i] = 1;
+				} /* EAGAIN: raced; repoll */
+			}
+			if(pending[i] && (fds[1-i].revents & POLLOUT)) {
+				ssize_t m;
+				do {
+					m = splice(pfd[i][0], NULL, outfd, NULL,
+					           pending[i],
+					           SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+				} while(m < 0 && errno == EINTR);
+				if(m < 0 && errno == EAGAIN) continue;
 				if(m <= 0) goto done;
-				n -= m;
+				pending[i] -= (size_t) m;
+			}
+			if(dead[i] && pending[i] == 0 && !flushed[i]) {
+				shutdown(outfd, SHUT_WR);
+				flushed[i] = 1;
 			}
 		}
 	}
 done:
-	close(pfd[0]);
-	close(pfd[1]);
+	fcntl(fd1, F_SETFL, fl[0]);
+	fcntl(fd2, F_SETFL, fl[1]);
+	close(pfd[0][0]);
+	close(pfd[0][1]);
+	close(pfd[1][0]);
+	close(pfd[1][1]);
 	return 0;
+unsupported:
+	fcntl(fd1, F_SETFL, fl[0]);
+	fcntl(fd2, F_SETFL, fl[1]);
+fail:
+	close(pfd[0][0]);
+	close(pfd[0][1]);
+	close(pfd[1][0]);
+	close(pfd[1][1]);
+	return -1;
 }
 #endif
 
