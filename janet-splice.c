@@ -53,25 +53,29 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
         janet_panic("fcntl failed");
     }
 
-    int dead[2] = {0, 0}, flushed[2] = {0, 0};
+    int dead[2] = {0, 0}, flushed[2] = {0, 0}, full[2] = {0, 0};
     size_t pending[2] = {0, 0};
     while (!(dead[0] && pending[0] == 0 && dead[1] && pending[1] == 0)) {
         /* fds[0] is `in`, fds[1] is `out`. direction 0 is in->out
            (pipe 0), direction 1 is out->in (pipe 1). a direction asks
            for POLLIN on its source while its pipe has room, and for
            POLLOUT on its destination while the pipe holds undelivered
-           data. an fd with no events is dropped from the poll set
-           (fd = -1): POLLERR/POLLHUP/POLLNVAL are reported
-           unconditionally and would wake poll() instantly on every
-           iteration, spinning at 100% cpu. */
+           data. pipe capacity is bounded by a fixed number of buffer
+           slots, not bytes: small fills can exhaust the slots at far
+           less than CHUNK bytes pending. full[i] latches that case so
+           we stop polling the source until the pipe drains completely
+           instead of spinning on EAGAIN. an fd with no events is
+           dropped from the poll set (fd = -1): POLLERR/POLLHUP/POLLNVAL
+           are reported unconditionally and would wake poll() instantly
+           on every iteration, spinning at 100% cpu. */
         struct pollfd fds[2] = {
             { .fd = sfds[0] },
             { .fd = sfds[1] },
         };
-        if (!dead[0] && pending[0] < CHUNK) fds[0].events |= POLLIN;
-        if (pending[0])                     fds[1].events |= POLLOUT;
-        if (!dead[1] && pending[1] < CHUNK) fds[1].events |= POLLIN;
-        if (pending[1])                     fds[0].events |= POLLOUT;
+        if (!dead[0] && !full[0] && pending[0] < CHUNK) fds[0].events |= POLLIN;
+        if (pending[0])                               fds[1].events |= POLLOUT;
+        if (!dead[1] && !full[1] && pending[1] < CHUNK) fds[1].events |= POLLIN;
+        if (pending[1])                               fds[0].events |= POLLOUT;
         if (!fds[0].events) fds[0].fd = -1;
         if (!fds[1].events) fds[1].fd = -1;
         if (poll(fds, 2, timeout_ms) <= 0) break; /* inactivity or error */
@@ -83,7 +87,7 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
         for (i = 0; i < 2; i++) {
             int src = sfds[i], dst = sfds[1 - i];
             ssize_t n;
-            if (!dead[i] && pending[i] < CHUNK
+            if (!dead[i] && !full[i] && pending[i] < CHUNK
                 && (fds[i].revents & POLLIN)) {
                 do {
                     n = splice(src, NULL, pfd[i][1], NULL,
@@ -98,7 +102,12 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
                        propagate EOF; keep relaying the other direction
                        until it too ends */
                     dead[i] = 1;
-                } /* EAGAIN: raced; repoll */
+                } else if (pending[i]) {
+                    /* EAGAIN while data is pending: the pipe ring ran
+                       out of buffer slots. wait for a full drain, which
+                       frees every slot, before reading again. */
+                    full[i] = 1;
+                } /* EAGAIN with empty pipe: raced; repoll */
             }
             if (pending[i] && (fds[1 - i].revents & POLLOUT)) {
                 ssize_t m;
@@ -110,6 +119,8 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
                 if (m < 0 && errno == EAGAIN) continue;
                 if (m <= 0) goto done;
                 pending[i] -= (size_t) m;
+                if (pending[i] == 0)
+                    full[i] = 0;
             }
             if (dead[i] && pending[i] == 0 && !flushed[i]) {
                 shutdown(dst, SHUT_WR);
