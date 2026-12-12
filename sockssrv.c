@@ -423,24 +423,29 @@ static int copyloop_splice(sockfd fd1, sockfd fd2) {
 	   || fcntl(fd1, F_SETFL, fl[0] | O_NONBLOCK) < 0
 	   || fcntl(fd2, F_SETFL, fl[1] | O_NONBLOCK) < 0)
 		goto fail;
-	int dead[2] = {0, 0}, flushed[2] = {0, 0};
+	int dead[2] = {0, 0}, flushed[2] = {0, 0}, full[2] = {0, 0};
 	size_t pending[2] = {0, 0};
 	while(!(dead[0] && pending[0] == 0 && dead[1] && pending[1] == 0)) {
 		/* fds[0] is fd1, fds[1] is fd2. direction 0 is fd1->fd2 (pipe 0),
 		   direction 1 is fd2->fd1 (pipe 1). a direction asks for POLLIN
 		   on its source while its pipe has room, and for POLLOUT on its
-		   destination while the pipe holds undelivered data. an fd with
-		   no events is dropped from the poll set (fd = SOCKFD_INVALID)
-		   because POLLERR/POLLHUP/POLLNVAL are reported unconditionally
-		   and would make poll() return instantly, spinning at 100% cpu. */
+		   destination while the pipe holds undelivered data. pipe
+		   capacity is bounded by a fixed number of buffer slots, not
+		   bytes: small fills can exhaust the slots at far less than
+		   SPLICE_BUFSZ bytes pending. full[i] latches that case so we
+		   stop polling the source until the pipe drains completely
+		   instead of spinning on EAGAIN. an fd with no events is
+		   dropped from the poll set (fd = SOCKFD_INVALID) because
+		   POLLERR/POLLHUP/POLLNVAL are reported unconditionally and
+		   would make poll() return instantly, spinning at 100% cpu. */
 		struct pollfd fds[2] = {
 			[0] = {.fd = fd1},
 			[1] = {.fd = fd2},
 		};
-		if(!dead[0] && pending[0] < SPLICE_BUFSZ) fds[0].events |= POLLIN;
-		if(pending[0])                            fds[1].events |= POLLOUT;
-		if(!dead[1] && pending[1] < SPLICE_BUFSZ) fds[1].events |= POLLIN;
-		if(pending[1])                            fds[0].events |= POLLOUT;
+		if(!dead[0] && !full[0] && pending[0] < SPLICE_BUFSZ) fds[0].events |= POLLIN;
+		if(pending[0])                                      fds[1].events |= POLLOUT;
+		if(!dead[1] && !full[1] && pending[1] < SPLICE_BUFSZ) fds[1].events |= POLLIN;
+		if(pending[1])                                      fds[0].events |= POLLOUT;
 		if(!fds[0].events) fds[0].fd = SOCKFD_INVALID;
 		if(!fds[1].events) fds[1].fd = SOCKFD_INVALID;
 		switch(poll(fds, 2, timeout ? timeout*1000 : -1)) {
@@ -458,7 +463,7 @@ static int copyloop_splice(sockfd fd1, sockfd fd2) {
 		for(i = 0; i < 2; i++) {
 			sockfd infd = sfds[i], outfd = sfds[1-i];
 			ssize_t n;
-			if(!dead[i] && pending[i] < SPLICE_BUFSZ
+			if(!dead[i] && !full[i] && pending[i] < SPLICE_BUFSZ
 			   && (fds[i].revents & POLLIN)) {
 				do {
 					n = splice(infd, NULL, pfd[i][1], NULL,
@@ -479,7 +484,13 @@ static int copyloop_splice(sockfd fd1, sockfd fd2) {
 					   propagate EOF; keep relaying the other
 					   direction until it too ends */
 					dead[i] = 1;
-				} /* EAGAIN: raced; repoll */
+				} else if(pending[i]) {
+					/* EAGAIN while data is pending: the pipe ring
+					   ran out of buffer slots. wait for a full
+					   drain, which frees every slot, before
+					   reading again. */
+					full[i] = 1;
+				} /* EAGAIN with empty pipe: raced; repoll */
 			}
 			if(pending[i] && (fds[1-i].revents & POLLOUT)) {
 				ssize_t m;
@@ -491,6 +502,8 @@ static int copyloop_splice(sockfd fd1, sockfd fd2) {
 				if(m < 0 && errno == EAGAIN) continue;
 				if(m <= 0) goto done;
 				pending[i] -= (size_t) m;
+				if(pending[i] == 0)
+					full[i] = 0;
 			}
 			if(dead[i] && pending[i] == 0 && !flushed[i]) {
 				shutdown(outfd, SHUT_WR);
