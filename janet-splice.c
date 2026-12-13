@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -154,5 +155,10 @@ static const JanetReg cfuns[] = {
 };
 
 JANET_MODULE_ENTRY(JanetTable *env) {
+    /* splice() has no MSG_NOSIGNAL escape hatch: writing into a socket
+       whose peer sent a RST kills the whole process with SIGPIPE unless
+       it is ignored.  splices in the relay then fail with EPIPE, which
+       the relay already treats as end of stream. */
+    signal(SIGPIPE, SIG_IGN);
     janet_cfuns(env, "z", cfuns);
 }
