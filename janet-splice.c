@@ -40,19 +40,12 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
         size_t pending;
         int eof, flushed, full;
     } d[2] = {
-        { .src = (int) in->handle,  .dst = (int) out->handle },
-        { .src = (int) out->handle, .dst = (int) in->handle  },
+        { .src = (int) in->handle,  .dst = (int) out->handle, .pfd = { -1, -1 } },
+        { .src = (int) out->handle, .dst = (int) in->handle,  .pfd = { -1, -1 } },
     };
+    int fl[2] = { -1, -1 };
     int i;
-
-    if (pipe(d[0].pfd)) janet_panic("pipe failed");
-    if (pipe(d[1].pfd)) {
-        close(d[0].pfd[0]);
-        close(d[0].pfd[1]);
-        janet_panic("pipe failed");
-    }
-    fcntl(d[0].pfd[0], F_SETPIPE_SZ, CHUNK); /* best effort; stays 64K if denied */
-    fcntl(d[1].pfd[0], F_SETPIPE_SZ, CHUNK);
+    const char *err = NULL;
 
     /* SPLICE_F_NONBLOCK only keeps splice() from waiting on the pipes;
        with the sockets in blocking mode a congested destination would
@@ -60,12 +53,20 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
        drains, stalling both directions and bypassing the inactivity
        timeout. Run the relay with both sockets non-blocking so that
        poll() alone decides when to wait. */
-    int fl[2] = { fcntl(d[0].src, F_GETFL), fcntl(d[1].src, F_GETFL) };
-    if (fl[0] < 0 || fl[1] < 0
-        || fcntl(d[0].src, F_SETFL, fl[0] | O_NONBLOCK) < 0
-        || fcntl(d[1].src, F_SETFL, fl[1] | O_NONBLOCK) < 0) {
-        if (fl[0] >= 0) fcntl(d[0].src, F_SETFL, fl[0]);
-        goto fail;
+    for (i = 0; i < 2; i++) {
+        if (pipe(d[i].pfd)) {
+            err = "pipe failed";
+            goto out;
+        }
+        fcntl(d[i].pfd[0], F_SETPIPE_SZ, CHUNK); /* best effort; stays 64K if denied */
+    }
+    for (i = 0; i < 2; i++) {
+        int f = fcntl(d[i].src, F_GETFL);
+        if (f < 0 || fcntl(d[i].src, F_SETFL, f | O_NONBLOCK) < 0) {
+            err = "fcntl failed";
+            goto out;
+        }
+        fl[i] = f;
     }
 
     while (!(d[0].eof && !d[0].pending && d[1].eof && !d[1].pending)) {
@@ -74,10 +75,11 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
            undelivered data. pipe capacity is bounded by a fixed number
            of buffer slots, not bytes: small fills can exhaust the slots
            at far less than CHUNK bytes pending, so full latches that
-           and only re-arms reads after a complete drain. an fd with no
-           events is dropped from the poll set: POLLERR/POLLHUP/POLLNVAL
-           are reported unconditionally and would wake poll() instantly
-           on every iteration, spinning at 100% cpu. */
+           and stops reading until the destination accepts more data.
+           an fd with no events is dropped from the poll set:
+           POLLERR/POLLHUP/POLLNVAL are reported unconditionally and
+           would wake poll() instantly on every iteration, spinning at
+           100% cpu. */
         struct pollfd fds[2] = {0};
         for (i = 0; i < 2; i++) {
             fds[i].fd = d[i].src;
@@ -88,7 +90,9 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
         }
         for (i = 0; i < 2; i++)
             if (!fds[i].events) fds[i].fd = -1;
-        if (poll(fds, 2, timeout_ms) <= 0) break; /* inactivity or error */
+        int pr = poll(fds, 2, timeout_ms);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) break; /* inactivity or error */
         /* an fd that reports only error conditions gives us nothing to
            consume, so poll() would return instantly every iteration */
         if ((fds[0].revents && !(fds[0].revents & (POLLIN | POLLOUT)))
@@ -110,17 +114,21 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
                     c->eof = 1;
                 } else if (c->pending) {
                     /* EAGAIN while data is pending: the pipe ring ran
-                       out of buffer slots. wait for a full drain, which
-                       frees every slot, before reading again. */
+                       out of buffer slots. */
                     c->full = 1;
                 } /* EAGAIN with empty pipe: raced; repoll */
             }
-            if (c->pending && (fds[1 - i].revents & POLLOUT)) {
+            /* both sockets are non-blocking, so try to drain whenever
+               data is pending rather than only after POLLOUT: freshly
+               filled bytes leave without an extra poll round, and a lost
+               POLLOUT wakeup can never strand data. any progress may
+               free pipe slots, so it also re-arms reads. */
+            if (c->pending) {
                 ssize_t m = xsplice(c->pfd[0], c->dst, c->pending);
-                if (m < 0 && errno == EAGAIN) continue;
-                if (m <= 0) goto done;
-                c->pending -= (size_t) m;
-                if (!c->pending) c->full = 0;
+                if (m > 0) {
+                    c->pending -= (size_t) m;
+                    c->full = 0;
+                } else if (m == 0 || errno != EAGAIN) goto out;
             }
             if (c->eof && !c->pending && !c->flushed) {
                 shutdown(c->dst, SHUT_WR);
@@ -128,20 +136,16 @@ static Janet cfun_relay(int32_t argc, Janet *argv) {
             }
         }
     }
-done:
-    fcntl(d[0].src, F_SETFL, fl[0]);
-    fcntl(d[1].src, F_SETFL, fl[1]);
+out:
     for (i = 0; i < 2; i++) {
-        close(d[i].pfd[0]);
-        close(d[i].pfd[1]);
+        if (fl[i] >= 0) fcntl(d[i].src, F_SETFL, fl[i]);
+        if (d[i].pfd[0] >= 0) {
+            close(d[i].pfd[0]);
+            close(d[i].pfd[1]);
+        }
     }
+    if (err) janet_panic(err);
     return janet_wrap_nil();
-fail:
-    for (i = 0; i < 2; i++) {
-        close(d[i].pfd[0]);
-        close(d[i].pfd[1]);
-    }
-    janet_panic("fcntl failed");
 }
 
 static const JanetReg cfuns[] = {
